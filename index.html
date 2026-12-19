@@ -187,12 +187,22 @@
                 </div>
                 <div class="body">
                     <div class="pitch">
-                        <div class="obj wide">
-                            <div class="phead">
+                        <div class="obj wide is-mid" id="pitchCard">
+                            <div class="phead pitch-head">
                                 <span>pitch corner</span>
+                                <div class="lvls" id="lvls" role="group" aria-label="Difficulty level">
+                                    <button class="cchip lchip" type="button" data-lvl="easy" aria-pressed="true">easy</button>
+                                    <button class="cchip lchip" type="button" data-lvl="medium" aria-pressed="false">medium</button>
+                                    <button class="cchip lchip" type="button" data-lvl="hard" aria-pressed="false">hard</button>
+                                </div>
                                 <span class="ok" id="pitchst">● 3 players on pitch</span>
                             </div>
-                            <div class="scene" id="scene">
+                            <div class="scene" id="scene" data-mode="midfield">
+                                <div class="score" id="score" aria-label="Passes: 0">PASSES <b id="scVal">0</b></div>
+                                <div class="score score-atk" id="scoreAtk" aria-label="Attack score: YOU 0 - 0 DEF, best 0">YOU <b id="scYou">0</b> - <b id="scDef">0</b> DEF<span class="sc-best"> · best: <b id="bestYou">0</b></span></div>
+                                <div class="score score-def" id="scoreDef" aria-label="Defence score: SAVES 0 - 0 GOALS, best 0">SAVES <b id="scSav">0</b> - <b id="scGol">0</b> GOALS<span class="sc-best"> · best: <b id="bestSav">0</b></span></div>
+                                <div class="ft-banner" id="ftBanner" aria-live="polite">Full time</div>
+                                <svg class="aim" id="aim" aria-hidden="true"><line id="aimLn" x1="0" y1="0" x2="0" y2="0"/></svg>
                                 <div class="floor"></div>
                                 <svg class="goal" viewBox="0 0 64 110" aria-hidden="true">
                                     <path d="M16 14L52 24V104H16" fill="none" stroke="var(--line2)" stroke-width="1.2"/>

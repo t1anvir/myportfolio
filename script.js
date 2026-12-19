@@ -118,15 +118,23 @@
         attack: 'attack',
         midfield: 'midfield',
         defence: 'defence'
-    };
+    }
+      , gameMode = 'midfield'
+      , onModeChange = null;
+    function setMode(w) {
+        w = modes[w] || 'midfield';
+        gameMode = w;
+        $$('#tiles .tile').forEach(function(x) {
+            x.setAttribute('aria-checked', $('b', x).textContent === w)
+        });
+        $('#stchip').textContent = w;
+        $('#now').textContent = w;
+        if (onModeChange)
+            onModeChange(w)
+    }
     $$('#tiles .tile').forEach(function(t) {
         t.addEventListener('click', function() {
-            $$('#tiles .tile').forEach(function(x) {
-                x.setAttribute('aria-checked', x === t)
-            });
-            var w = modes[$('b', t).textContent] || 'attack';
-            $('#stchip').textContent = w;
-            $('#now').textContent = w
+            setMode($('b', t).textContent)
         })
     });
 
@@ -267,8 +275,700 @@
             z: 0,
             vx: 0,
             vz: 0,
-            rot: 0
+            rot: 0,
+            userShot: false,
+            blockCool: 0,
+            kickAge: 0
         };
+        var LEVEL_ORDER = ['easy', 'medium', 'hard']
+          , LEVELS = {
+            attack: {
+                easy: {
+                    defSpeed: .6,
+                    reactMs: 600,
+                    predict: false,
+                    clearMin: 180,
+                    clearVar: 90,
+                    clearVz: 110,
+                    goalScale: 1.2
+                },
+                medium: {
+                    defSpeed: 1,
+                    reactMs: 300,
+                    predict: false,
+                    clearMin: 260,
+                    clearVar: 140,
+                    clearVz: 150,
+                    goalScale: 1
+                },
+                hard: {
+                    defSpeed: 1.3,
+                    reactMs: 100,
+                    predict: true,
+                    clearMin: 360,
+                    clearVar: 180,
+                    clearVz: 190,
+                    goalScale: .8
+                }
+            },
+            defence: {
+                easy: {
+                    shootInterval: 3000,
+                    shotSpeed: .72,
+                    accuracy: 'easy',
+                    fakeChance: 0
+                },
+                medium: {
+                    shootInterval: 2000,
+                    shotSpeed: 1,
+                    accuracy: 'medium',
+                    fakeChance: 0
+                },
+                hard: {
+                    shootInterval: 1200,
+                    shotSpeed: 1.32,
+                    accuracy: 'hard',
+                    fakeChance: .35
+                }
+            }
+        }
+          , isCoarse = !!(window.matchMedia && matchMedia('(pointer: coarse)').matches)
+          , level = 'easy'
+          , pitchCard = $('#pitchCard')
+          , lvlBtns = $$('.lchip', pitchCard || document)
+          , modeStatus = {
+            attack: '● attack · press & shoot',
+            midfield: '● midfield · tiki-taka',
+            defence: '● defence · hold the line'
+        }
+          , goalEl = $('.goal', scene)
+          , scoreEl = $('#score')
+          , scVal = $('#scVal')
+          , scoreAtkEl = $('#scoreAtk')
+          , scYou = $('#scYou')
+          , scDef = $('#scDef')
+          , scoreDefEl = $('#scoreDef')
+          , scSav = $('#scSav')
+          , scGol = $('#scGol')
+          , bestYouEl = $('#bestYou')
+          , bestSavEl = $('#bestSav')
+          , bestMap = {}
+          , ftBanner = $('#ftBanner')
+          , aimEl = $('#aim')
+          , aimLn = $('#aimLn')
+          , GK_W = 34
+          , GK_H = 34
+          , gkEl = document.createElement('div')
+          , gkX = W - 56
+          , gkZ = 18
+          , gkTargetX = W - 56
+          , gkTargetZ = 18
+          , saves = 0
+          , conceded = 0
+          , defShooterIdx = 0
+          , defTimer = 1100
+          , defShotLive = false
+          , defShotAge = 0
+          , defFakeMs = 0
+          , defFakeDone = false
+          , lastShooter = null
+          , fullTime = false
+          , ftTm = 0
+          , lvlTm = 0
+          , lvlPending = false
+          , passes = 0
+          , youScore = 0
+          , defScore = 0
+          , lastKicker = null
+          , passReady = false
+          , goalTm = 0
+          , resetBallTm = 0
+          , goalResetting = false
+          , drag = null
+          , stt;
+        function atkCfg() {
+            return LEVELS.attack[level]
+        }
+        function defCfg() {
+            return LEVELS.defence[level]
+        }
+        function goalMaxZ() {
+            return Math.round(94 * (gameMode === 'attack' ? atkCfg().goalScale : 1))
+        }
+        function syncGoalScale() {
+            scene.style.setProperty('--gscale', gameMode === 'attack' ? atkCfg().goalScale : 1)
+        }
+        function syncLvlChips() {
+            lvlBtns.forEach(function(b) {
+                b.setAttribute('aria-pressed', b.dataset.lvl === level)
+            })
+        }
+        function bestKey(m, l) {
+            return 'fan-best-' + m + '-' + l
+        }
+        function loadBestAll() {
+            ['attack', 'defence'].forEach(function(m) {
+                LEVEL_ORDER.forEach(function(l) {
+                    var k = bestKey(m, l)
+                      , v = 0;
+                    try {
+                        var p = parseInt(localStorage.getItem(k), 10);
+                        if (p > 0 && isFinite(p))
+                            v = p
+                    } catch (err) {}
+                    bestMap[k] = v
+                })
+            })
+        }
+        function getBest(m, l) {
+            return bestMap[bestKey(m, l)] || 0
+        }
+        function saveBestVal(m, l, val) {
+            var k = bestKey(m, l);
+            bestMap[k] = val;
+            try {
+                localStorage.setItem(k, String(val))
+            } catch (err) {}
+        }
+        function renderBest() {
+            if (bestYouEl)
+                bestYouEl.textContent = getBest('attack', level);
+            if (bestSavEl)
+                bestSavEl.textContent = getBest('defence', level)
+        }
+        loadBestAll();
+        renderBest();
+        syncLvlChips();
+        gkEl.className = 'gk';
+        gkEl.setAttribute('aria-hidden', 'true');
+        gkEl.innerHTML = '<svg viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true">'
+            + '<rect x="5" y="1" width="6" height="2" fill="#2c1e16"/>'
+            + '<rect x="5" y="3" width="6" height="3" fill="#f0c4a0"/>'
+            + '<rect x="6" y="4" width="1" height="1" fill="#111"/>'
+            + '<rect x="9" y="4" width="1" height="1" fill="#111"/>'
+            + '<rect x="1" y="5" width="3" height="3" fill="#e4e4e4"/>'
+            + '<rect x="12" y="5" width="3" height="3" fill="#e4e4e4"/>'
+            + '<rect x="3" y="6" width="2" height="2" fill="#22c55e"/>'
+            + '<rect x="11" y="6" width="2" height="2" fill="#22c55e"/>'
+            + '<rect x="5" y="6" width="6" height="5" fill="#22c55e"/>'
+            + '<rect x="7" y="7" width="2" height="2" fill="#EDBB00"/>'
+            + '<rect x="5" y="11" width="6" height="2" fill="#1a1a1a"/>'
+            + '<rect x="5" y="13" width="2" height="2" fill="#f0c4a0"/>'
+            + '<rect x="9" y="13" width="2" height="2" fill="#f0c4a0"/>'
+            + '<rect x="4" y="15" width="3" height="1" fill="#111"/>'
+            + '<rect x="9" y="15" width="3" height="1" fill="#111"/>'
+            + '</svg>';
+        scene.appendChild(gkEl);
+        function placeGk() {
+            var base = H - FLOOR + 8
+              , tilt = reduce ? 0 : Math.max(-10, Math.min(10, (gkTargetZ - gkZ) * .35));
+            gkEl.style.transform = 'translate(' + (gkX - GK_W / 2) + 'px,' + (base - GK_H - gkZ) + 'px) rotate(' + tilt + 'deg)'
+        }
+        function setLevel(l, resetRound) {
+            if (!LEVELS.attack[l])
+                return;
+            clearTimeout(lvlTm);
+            lvlPending = false;
+            level = l;
+            syncLvlChips();
+            syncGoalScale();
+            renderBest();
+            if (resetRound) {
+                if (gameMode === 'attack') {
+                    setAtkScore(0, 0);
+                    resetBallCenter();
+                    if (typeof players !== 'undefined')
+                        initDefenders()
+                } else if (gameMode === 'defence') {
+                    if (typeof players !== 'undefined')
+                        initDefMode()
+                }
+            }
+        }
+        function triggerLevelShift(nextLvl, label) {
+            if (lvlPending)
+                return;
+            lvlPending = true;
+            showBubble(label + ': ' + nextLvl.toUpperCase(), W / 2, 42, 'lsay');
+            clearTimeout(lvlTm);
+            var fromMode = gameMode;
+            lvlTm = setTimeout(function() {
+                lvlPending = false;
+                if (gameMode === fromMode)
+                    setLevel(nextLvl, true)
+            }, 650)
+        }
+        lvlBtns.forEach(function(b) {
+            b.addEventListener('click', function() {
+                setLevel(b.dataset.lvl, true)
+            })
+        });
+        function setDefScore(sv, gl) {
+            saves = sv;
+            conceded = gl;
+            if (sv > getBest('defence', level))
+                saveBestVal('defence', level, sv);
+            if (scSav)
+                scSav.textContent = sv;
+            if (scGol)
+                scGol.textContent = gl;
+            renderBest();
+            if (scoreDefEl)
+                scoreDefEl.setAttribute('aria-label', 'Defence score: SAVES ' + sv + ' - ' + gl + ' GOALS, best ' + getBest('defence', level))
+        }
+        function shooterHomeX(i) {
+            return Math.max(CW / 2 + 4, Math.min(W - 140, W * [.16, .34, .52][i]))
+        }
+        function initDefMode() {
+            clearTimeout(ftTm);
+            clearTimeout(lvlTm);
+            lvlPending = false;
+            fullTime = false;
+            if (ftBanner)
+                ftBanner.classList.remove('on');
+            var oldLv = $('.lsay', scene);
+            if (oldLv)
+                oldLv.remove();
+            setDefScore(0, 0);
+            defShooterIdx = 0;
+            defTimer = Math.min(1200, defCfg().shootInterval);
+            defShotLive = false;
+            defShotAge = 0;
+            defFakeMs = 0;
+            defFakeDone = false;
+            lastShooter = null;
+            gkX = gkTargetX = W - 56;
+            gkZ = gkTargetZ = 18;
+            placeGk();
+            players.forEach(function(p, i) {
+                p.mode = 'defidle';
+                p.x = shooterHomeX(i) - CW / 2;
+                p.z = 0;
+                p.vz = 0;
+                p.dir = 1;
+                p.fd = 1;
+                p.sp.style.transform = '';
+                p.cool = 0;
+                p.hit = true;
+                setCls(p, 'st');
+                p.el.style.transform = 'translate(' + p.x + 'px,' + (H - FLOOR + 8 - CH) + 'px)'
+            });
+            B.x = shooterHomeX(0) + 22;
+            B.z = 0;
+            B.vx = 0;
+            B.vz = 0;
+            B.userShot = false;
+            ball.style.transition = '';
+            placeBall()
+        }
+        function onDefSave() {
+            defShotLive = false;
+            setDefScore(saves + 1, conceded);
+            bumpEl(scoreDefEl);
+            B.vx = -(240 + Math.random() * 140);
+            B.vz = 110 + Math.random() * 120;
+            var base = H - FLOOR + 8;
+            showBubble('What a save!', Math.max(48, Math.min(W - 50, gkX)), Math.max(40, base - GK_H - gkZ - 28), 'ssay');
+            if (!reduce) {
+                gkEl.classList.remove('save');
+                void gkEl.offsetWidth;
+                gkEl.classList.add('save')
+            }
+            var li = LEVEL_ORDER.indexOf(level);
+            if (saves >= 5 && li >= 0 && li < LEVEL_ORDER.length - 1)
+                triggerLevelShift(LEVEL_ORDER[li + 1], 'LEVEL UP')
+        }
+        function onDefGoal() {
+            defShotLive = false;
+            setDefScore(saves, conceded + 1);
+            bumpEl(scoreDefEl);
+            showBubble('GOOOL!', Math.max(38, Math.min(W - 38, W - 42)), Math.max(40, H - 154), 'gsay');
+            goalBurst(Math.max(20, W - 42), H - 80);
+            if (lastShooter) {
+                lastShooter.mode = 'happy';
+                lastShooter.t = 900;
+                lastShooter.z = 0;
+                lastShooter.vz = reduce ? 0 : 180
+            }
+            var li = LEVEL_ORDER.indexOf(level);
+            if (conceded >= 3 && li > 0) {
+                triggerLevelShift(LEVEL_ORDER[li - 1], 'LEVEL DOWN')
+            } else if (li === 0 && conceded >= 5) {
+                fullTime = true;
+                if (ftBanner)
+                    ftBanner.classList.add('on');
+                clearTimeout(ftTm);
+                ftTm = setTimeout(function() {
+                    if (gameMode === 'defence')
+                        initDefMode()
+                }, 2200)
+            }
+        }
+        function setPasses(n) {
+            passes = n;
+            if (scVal)
+                scVal.textContent = n;
+            if (scoreEl)
+                scoreEl.setAttribute('aria-label', 'Passes: ' + n)
+        }
+        function bumpEl(el) {
+            if (el && !reduce) {
+                el.classList.remove('bump');
+                void el.offsetWidth;
+                el.classList.add('bump')
+            }
+        }
+        function bumpPass() {
+            setPasses(passes + 1);
+            bumpEl(scoreEl)
+        }
+        function setAtkScore(y, d) {
+            youScore = y;
+            defScore = d;
+            if (y > getBest('attack', level))
+                saveBestVal('attack', level, y);
+            if (scYou)
+                scYou.textContent = y;
+            if (scDef)
+                scDef.textContent = d;
+            renderBest();
+            if (scoreAtkEl)
+                scoreAtkEl.setAttribute('aria-label', 'Attack score: YOU ' + y + ' - ' + d + ' DEF, best ' + getBest('attack', level))
+        }
+        function placeBall() {
+            var base = H - FLOOR + 8;
+            ball.style.transform = 'translate(' + (B.x - BR) + 'px,' + (base - 2 * BR - B.z) + 'px) rotate(' + B.rot + 'deg)'
+        }
+        function resetBallCenter() {
+            clearTimeout(resetBallTm);
+            goalResetting = false;
+            B.x = W * .5;
+            B.z = 0;
+            B.vx = 0;
+            B.vz = 0;
+            B.userShot = false;
+            B.blockCool = 0;
+            ball.style.transition = '';
+            placeBall()
+        }
+        function clearAim() {
+            if (aimEl)
+                aimEl.classList.remove('on')
+        }
+        function endDrag() {
+            if (!drag)
+                return;
+            try {
+                ball.releasePointerCapture(drag.id)
+            } catch (err) {}
+            drag = null;
+            ball.classList.remove('drag');
+            clearAim()
+        }
+        function showBubble(txt, x, y, cls) {
+            if (cls) {
+                var old = $('.' + cls, scene);
+                if (old)
+                    old.remove()
+            }
+            var sy = document.createElement('span');
+            sy.className = 'say' + (cls ? ' ' + cls : '');
+            sy.textContent = txt;
+            sy.style.left = x + 'px';
+            sy.style.top = y + 'px';
+            sy.addEventListener('animationend', function() {
+                sy.remove()
+            });
+            scene.appendChild(sy)
+        }
+        function goalBurst(x, y) {
+            if (reduce)
+                return;
+            for (var i = 0; i < 12; i++)
+                (function(i) {
+                    var h = document.createElement('i');
+                    h.className = 'cnf';
+                    h.style.background = ccols[i % ccols.length];
+                    h.style.left = (x + (i - 5.5) * 4) + 'px';
+                    h.style.top = y + 'px';
+                    h.style.setProperty('--dx', ((i - 5.5) * 10 + (Math.random() * 12 - 6)) + 'px');
+                    h.style.setProperty('--dy', (-36 - (i % 3) * 16) + 'px');
+                    h.style.setProperty('--rot', ((i % 2 ? 1 : -1) * (140 + i * 25)) + 'deg');
+                    h.style.animationDelay = (i * 40) + 'ms';
+                    h.addEventListener('animationend', function() {
+                        h.remove()
+                    });
+                    scene.appendChild(h)
+                }
+                )(i)
+        }
+        function onAtkGoal() {
+            if (goalResetting)
+                return;
+            goalResetting = true;
+            var base = H - FLOOR + 8
+              , gMax = goalMaxZ();
+            setAtkScore(youScore + 1, defScore);
+            bumpEl(scoreAtkEl);
+            showBubble('GOOOL!', Math.max(38, Math.min(W - 38, W - 42)), Math.max(42, base - gMax - 58), 'gsay');
+            goalBurst(Math.max(20, W - 42), Math.max(60, base - gMax * .55));
+            var li = LEVEL_ORDER.indexOf(level);
+            if (youScore >= 3 && li >= 0 && li < LEVEL_ORDER.length - 1) {
+                triggerLevelShift(LEVEL_ORDER[li + 1], 'LEVEL UP')
+            }
+            resetBallTm = setTimeout(function() {
+                if (gameMode === 'attack')
+                    resetBallCenter()
+            }, 380)
+        }
+        function onAtkBlock(c) {
+            setAtkScore(youScore, defScore + 1);
+            bumpEl(scoreAtkEl);
+            var base = H - FLOOR + 8;
+            showBubble('block', Math.max(28, Math.min(W - 28, c.x + CW / 2)), Math.max(40, base - CH - 18), 'bsay');
+            B.blockCool = 260;
+            B.userShot = false;
+            c.cool = 850
+        }
+        function syncGoal(hide, instant) {
+            clearTimeout(goalTm);
+            if (!goalEl)
+                return;
+            if (hide) {
+                scene.classList.add('goal-fade');
+                if (instant || reduce) {
+                    scene.classList.add('goal-none')
+                } else {
+                    goalTm = setTimeout(function() {
+                        if (gameMode === 'midfield')
+                            scene.classList.add('goal-none')
+                    }, 380)
+                }
+            } else {
+                scene.classList.remove('goal-none');
+                if (!instant && !reduce)
+                    void goalEl.offsetWidth;
+                scene.classList.remove('goal-fade')
+            }
+        }
+        function initDefenders() {
+            players.forEach(function(p) {
+                p.mode = 'defend';
+                p.z = 0;
+                p.vz = 0;
+                p.cool = 0;
+                p.hit = true
+            })
+        }
+        function initDefaultAI() {
+            players[0].mode = 'dribble';
+            players[0].t = 7000;
+            players[1].mode = 'dribble';
+            players[1].t = 6000;
+            players[2].mode = 'rest';
+            players[2].t = 8000;
+            players.forEach(function(p) {
+                p.z = 0;
+                p.vz = 0;
+                p.hit = true
+            })
+        }
+        function applyMode(w, instant) {
+            var prev = scene.dataset.mode;
+            scene.dataset.mode = w;
+            if (pitchCard)
+                pitchCard.classList.toggle('is-mid', w === 'midfield');
+            endDrag();
+            clearTimeout(resetBallTm);
+            clearTimeout(ftTm);
+            clearTimeout(lvlTm);
+            lvlPending = false;
+            goalResetting = false;
+            fullTime = false;
+            defShotLive = false;
+            if (ftBanner)
+                ftBanner.classList.remove('on');
+            var oldLv = $('.lsay', scene);
+            if (oldLv)
+                oldLv.remove();
+            syncGoalScale();
+            renderBest();
+            syncGoal(w === 'midfield', instant);
+            if (w === 'midfield') {
+                setPasses(0);
+                lastKicker = null;
+                passReady = false;
+                B.userShot = false;
+                if ((prev === 'attack' || prev === 'defence') && typeof players !== 'undefined')
+                    initDefaultAI()
+            } else if (w === 'attack') {
+                setAtkScore(0, 0);
+                resetBallCenter();
+                if (typeof players !== 'undefined')
+                    initDefenders()
+            } else if (w === 'defence') {
+                B.userShot = false;
+                if (typeof players !== 'undefined')
+                    initDefMode()
+            }
+            clearTimeout(stt);
+            var st = $('#pitchst');
+            if (st)
+                st.textContent = modeStatus[w] || '● 3 players on pitch'
+        }
+        function updateKeeperTarget(e) {
+            if (gameMode !== 'defence')
+                return;
+            var sr = scene.getBoundingClientRect()
+              , base = H - FLOOR + 8
+              , fx = Math.max(0, Math.min(1, (e.clientX - sr.left) / Math.max(1, W)))
+              , rawZ = base - (e.clientY - sr.top) - GK_H / 2;
+            gkTargetX = (W - 72) + fx * 30;
+            gkTargetZ = Math.max(0, Math.min(62, rawZ));
+            if (reduce) {
+                gkX = gkTargetX;
+                gkZ = gkTargetZ;
+                placeGk()
+            }
+        }
+        scene.addEventListener('pointermove', updateKeeperTarget);
+        scene.addEventListener('pointerdown', function(e) {
+            if (gameMode !== 'defence')
+                return;
+            if (e.target.closest('.pc'))
+                return;
+            updateKeeperTarget(e)
+        });
+        ball.addEventListener('pointerdown', function(e) {
+            if (gameMode !== 'attack' || goalResetting)
+                return;
+            if (e.pointerType === 'mouse' && e.button !== 0)
+                return;
+            e.preventDefault();
+            e.stopPropagation();
+            drag = {
+                id: e.pointerId,
+                sx: e.clientX,
+                sy: e.clientY,
+                samples: [{
+                    x: e.clientX,
+                    y: e.clientY,
+                    t: performance.now()
+                }]
+            };
+            ball.classList.add('drag');
+            ball.style.transition = '';
+            B.vx = 0;
+            B.vz = 0;
+            B.userShot = false;
+            try {
+                ball.setPointerCapture(e.pointerId)
+            } catch (err) {}
+        });
+        window.addEventListener('pointermove', function(e) {
+            if (!drag || e.pointerId !== drag.id)
+                return;
+            var now = performance.now();
+            drag.samples.push({
+                x: e.clientX,
+                y: e.clientY,
+                t: now
+            });
+            while (drag.samples.length > 2 && now - drag.samples[0].t > 140)
+                drag.samples.shift();
+            if (aimEl && aimLn) {
+                var base = H - FLOOR + 8
+                  , bx = B.x
+                  , by = base - BR - B.z
+                  , dx = e.clientX - drag.sx
+                  , dy = e.clientY - drag.sy
+                  , len = Math.hypot(dx, dy);
+                if (len >= 6) {
+                    var cl = Math.min(96, len);
+                    aimLn.setAttribute('x1', bx);
+                    aimLn.setAttribute('y1', by);
+                    aimLn.setAttribute('x2', bx + dx / len * cl);
+                    aimLn.setAttribute('y2', by + dy / len * cl);
+                    aimEl.classList.add('on')
+                } else {
+                    aimEl.classList.remove('on')
+                }
+            }
+        });
+        function finishBallDrag(e, cancelled) {
+            if (!drag || e.pointerId !== drag.id)
+                return;
+            var d = drag;
+            endDrag();
+            if (cancelled || gameMode !== 'attack' || goalResetting)
+                return;
+            var dx = e.clientX - d.sx
+              , dy = e.clientY - d.sy;
+            if (Math.hypot(dx, dy) < 8)
+                return;
+            if (reduce) {
+                var base = H - FLOOR + 8
+                  , maxZ = base - 2 * BR - 4
+                  , nx = Math.max(BR, Math.min(W - BR - 24, B.x + dx * 2.2))
+                  , nz = Math.max(0, Math.min(maxZ, B.z - dy * 1.4));
+                B.x = nx;
+                B.z = nz;
+                ball.style.transition = 'transform .24s ease-out';
+                placeBall();
+                if (nx >= W - 68 && nz <= goalMaxZ()) {
+                    onAtkGoal()
+                } else if (dx > 0 && nz <= (atkCfg().predict ? 52 : 44)) {
+                    for (var i = 0; i < players.length; i++) {
+                        if (Math.abs((players[i].x + CW / 2) - nx) < 34 && nx < W - 46) {
+                            onAtkBlock(players[i]);
+                            B.x = Math.max(BR, nx - 55);
+                            placeBall();
+                            break
+                        }
+                    }
+                }
+                return
+            }
+            var vx = dx * 9
+              , vz = -dy * 9;
+            if (d.samples.length >= 2) {
+                var s0 = d.samples[0]
+                  , s1 = d.samples[d.samples.length - 1]
+                  , dtMs = s1.t - s0.t;
+                if (dtMs >= 16) {
+                    var fvx = (s1.x - s0.x) / dtMs * 820
+                      , fvz = -(s1.y - s0.y) / dtMs * 820;
+                    if (Math.hypot(fvx, fvz) > Math.hypot(vx, vz)) {
+                        vx = fvx;
+                        vz = fvz
+                    }
+                }
+            }
+            var spd = Math.hypot(vx, vz);
+            if (spd > 940) {
+                vx = vx / spd * 940;
+                vz = vz / spd * 940
+            }
+            if (vz < 120 && Math.abs(vx) > 80)
+                vz = Math.max(vz, 160);
+            B.vx = vx;
+            B.vz = Math.max(-200, Math.min(720, vz));
+            B.userShot = true;
+            B.kickAge = 0;
+            go()
+        }
+        window.addEventListener('pointerup', function(e) {
+            finishBallDrag(e, false)
+        });
+        window.addEventListener('pointercancel', function(e) {
+            finishBallDrag(e, true)
+        });
+        setMode(gameMode);
+        applyMode(gameMode, true);
+        onModeChange = function(w) {
+            applyMode(w, false)
+        }
+        ;
         var defs = ['p1', 'p2', 'p3'];
         function setCls(c, cls) {
             if (cls !== c.cls) {
@@ -343,12 +1043,14 @@
             }
         }
         function separate() {
+            if (gameMode === 'defence')
+                return;
             for (var i = 0; i < players.length; i++)
                 for (var k = i + 1; k < players.length; k++) {
                     var a = players[i]
                       , b = players[k]
                       , d = a.x - b.x
-                      , ov = 92 - Math.abs(d);
+                      , ov = (gameMode === 'attack' ? 56 : 92) - Math.abs(d);
                     if (ov > 0) {
                         var sg = d >= 0 ? 1 : -1
                           , na = a.mode === 'rest'
@@ -366,28 +1068,82 @@
         }
         function step(dt) {
             var s = dt / 1000
-              , base = H - FLOOR + 8;
-            B.vx *= Math.pow(.4, s);
-            B.x += B.vx * s;
-            if (B.x < BR) {
-                B.x = BR;
-                B.vx = Math.abs(B.vx) * .8
-            }
-            if (B.x > W - BR - 24) {
-                B.x = W - BR - 24;
-                B.vx = -Math.abs(B.vx) * .8
-            }
-            if (B.z > 0 || B.vz !== 0) {
-                B.vz -= 900 * s;
-                B.z += B.vz * s;
-                if (B.z <= 0) {
-                    B.z = 0;
-                    B.vz = Math.abs(B.vz) > 40 ? -B.vz * .45 : 0
+              , base = H - FLOOR + 8
+              , maxZ = base - 2 * BR - 4;
+            if (B.blockCool > 0)
+                B.blockCool -= dt;
+            if (B.userShot)
+                B.kickAge += dt;
+            if (gameMode === 'defence') {
+                gkX += (gkTargetX - gkX) * Math.min(1, s * 18);
+                gkZ += (gkTargetZ - gkZ) * Math.min(1, s * 18);
+                placeGk();
+                if (!fullTime && !lvlPending) {
+                    if (defShotLive) {
+                        defShotAge += dt;
+                        if (defShotAge > 2800)
+                            defShotLive = false
+                    } else {
+                        defTimer -= dt;
+                        if (defTimer <= 0) {
+                            var sh = players[defShooterIdx]
+                              , dc = defCfg();
+                            defShooterIdx = (defShooterIdx + 1) % players.length;
+                            lastShooter = sh;
+                            sh.mode = 'defshoot';
+                            sh.z = 0;
+                            sh.vz = 180;
+                            sh.dir = 1;
+                            sh.hit = false;
+                            defFakeMs = Math.random() < dc.fakeChance ? 380 + Math.random() * 180 : 0;
+                            defFakeDone = false;
+                            B.x = sh.x + CW / 2 + 22;
+                            B.z = 0;
+                            B.vx = 0;
+                            B.vz = 0;
+                            defShotLive = true;
+                            defShotAge = 0;
+                            defTimer = dc.shootInterval
+                        }
+                    }
                 }
             }
-            B.rot += B.vx * s * 3;
-            ball.style.transform = 'translate(' + (B.x - BR) + 'px,' + (base - 2 * BR - B.z) + 'px) rotate(' + B.rot + 'deg)';
-            players.forEach(function(c) {
+            if (!drag && !goalResetting) {
+                B.vx *= Math.pow(.4, s);
+                B.x += B.vx * s;
+                if (gameMode === 'defence' && defShotLive && B.vx > 0 && B.x >= gkX - 24 && B.x <= gkX + 24 && B.z >= gkZ - 10 && B.z <= gkZ + GK_H + 6) {
+                    onDefSave()
+                }
+                if (B.x < BR) {
+                    B.x = BR;
+                    B.vx = Math.abs(B.vx) * .8
+                }
+                var rMax = W - BR - (gameMode === 'midfield' ? 4 : 24);
+                if (B.x > rMax) {
+                    B.x = rMax;
+                    if (gameMode === 'attack' && B.vx > 0 && B.z <= goalMaxZ()) {
+                        onAtkGoal()
+                    } else if (gameMode === 'defence' && defShotLive && B.vx > 0) {
+                        onDefGoal()
+                    }
+                    B.vx = -Math.abs(B.vx) * .8
+                }
+                if (B.z > 0 || B.vz !== 0) {
+                    B.vz -= 900 * s;
+                    B.z += B.vz * s;
+                    if ((gameMode === 'attack' || gameMode === 'defence') && B.z > maxZ) {
+                        B.z = maxZ;
+                        B.vz = -Math.abs(B.vz) * .45
+                    }
+                    if (B.z <= 0) {
+                        B.z = 0;
+                        B.vz = Math.abs(B.vz) > 40 ? -B.vz * .45 : 0
+                    }
+                }
+                B.rot += B.vx * s * 3
+            }
+            placeBall();
+            players.forEach(function(c, pi) {
                 c.t -= dt;
                 if (c.cool > 0)
                     c.cool -= dt;
@@ -405,8 +1161,88 @@
                         }
                     }
                     if (c.t <= 0) {
-                        c.mode = 'idle';
+                        c.mode = gameMode === 'attack' ? 'defend' : (gameMode === 'defence' ? 'defidle' : 'idle');
                         c.t = 1500
+                    }
+                } else if (c.mode === 'defidle') {
+                    want = shooterHomeX(pi);
+                    sp = 100;
+                    if (Math.abs(want - cx) <= 4)
+                        c.dir = 1
+                } else if (c.mode === 'defshoot') {
+                    if (!c.hit && c.vz <= 0 && defFakeMs > 0 && !defFakeDone) {
+                        defFakeMs -= dt;
+                        c.z = 0;
+                        if (defFakeMs <= 0) {
+                            defFakeDone = true;
+                            c.vz = 180
+                        }
+                    } else {
+                        c.vz -= 900 * s;
+                        c.z += c.vz * s;
+                        if (!c.hit && c.vz <= 0) {
+                            c.hit = true;
+                            var dc = defCfg()
+                              , spd = dc.shotSpeed * (isCoarse && level === 'hard' ? .85 : 1)
+                              , dk = -Math.log(.4)
+                              , dDist = (W - 32) - B.x
+                              , baseT = (W < 480 ? .48 : .62) + Math.random() * .24
+                              , dT = baseT / spd
+                              , cornerZ = 40;
+                            if (dc.accuracy === 'easy') {
+                                cornerZ = Math.random() < .8 ? Math.max(8, Math.min(82, gkTargetZ + GK_H * .5 + (Math.random() * 28 - 14))) : 24 + Math.random() * 38
+                            } else if (dc.accuracy === 'hard') {
+                                var topC = 70 + Math.random() * 18
+                                  , botC = 4 + Math.random() * 16
+                                  , gkMid = gkTargetZ + GK_H * .5;
+                                cornerZ = Math.random() < .65 ? (Math.abs(topC - gkMid) > Math.abs(botC - gkMid) ? topC : botC) : (Math.random() < .5 ? topC : botC)
+                            } else {
+                                var cp = Math.floor(Math.random() * 3);
+                                cornerZ = cp === 0 ? 6 + Math.random() * 18 : (cp === 1 ? 32 + Math.random() * 22 : 64 + Math.random() * 22)
+                            }
+                            B.vx = dDist * dk / (1 - Math.exp(-dk * dT));
+                            B.vz = (cornerZ - B.z + 450 * dT * dT) / dT
+                        }
+                        if (c.z <= 0) {
+                            c.z = 0;
+                            c.vz = 0;
+                            c.mode = 'defidle'
+                        }
+                    }
+                } else if (c.mode === 'defend') {
+                    var ac = atkCfg();
+                    if (c.z > 0 || c.vz !== 0) {
+                        c.vz -= 900 * s;
+                        c.z += c.vz * s;
+                        if (c.z <= 0) {
+                            c.z = 0;
+                            c.vz = 0
+                        }
+                    }
+                    var gLine = W - 64
+                      , minDef = Math.min(gLine - 16, B.x + 115)
+                      , frac = [.15, .55, .95][pi]
+                      , trackX = ac.predict && B.vx > 20 ? Math.min(gLine + 6, B.x + B.vx * .22) : B.x
+                      , home = Math.max(CW / 2 + 2, Math.min(gLine + 6, (ac.predict && B.vx > 20 ? Math.min(gLine - 16, trackX + 20) : minDef) + (gLine - minDef) * frac))
+                      , bd = B.x - cx
+                      , bLimit = ac.predict ? 52 : 44
+                      , bKick = ac.predict ? 100 : 120;
+                    if (!goalResetting && B.vx > 35 && B.kickAge >= bKick && B.blockCool <= 0 && c.cool <= 0 && B.x < W - 46 && Math.abs(bd) < 22 && B.z <= bLimit) {
+                        c.z = 0;
+                        c.vz = ac.predict ? 200 : 160;
+                        c.dir = -1;
+                        B.vx = -(ac.clearMin + Math.random() * ac.clearVar);
+                        B.vz = ac.clearVz + Math.random() * 70;
+                        onAtkBlock(c)
+                    } else if (!goalResetting && B.vx > 20 && B.kickAge >= ac.reactMs && Math.abs(trackX - cx) < (ac.predict ? 150 : 105) && B.x < gLine) {
+                        want = trackX;
+                        sp = 175 * ac.defSpeed
+                    } else {
+                        want = home;
+                        sp = 115 * ac.defSpeed
+                    }
+                    if (want !== null && Math.abs(want - cx) <= 4) {
+                        c.dir = B.x >= cx ? 1 : -1
                     }
                 } else if (c.mode === 'shoot') {
                     c.vz -= 900 * s;
@@ -420,7 +1256,13 @@
                         else if (kk < 0 && B.x < W * .3)
                             kk = 1;
                         B.vx = kk * (170 + Math.random() * 190);
-                        B.vz = 130 + Math.random() * 100
+                        B.vz = 130 + Math.random() * 100;
+                        if (gameMode === 'midfield') {
+                            if (passReady && lastKicker && lastKicker !== c)
+                                bumpPass();
+                            lastKicker = c;
+                            passReady = true
+                        }
                     }
                     if (c.z <= 0) {
                         c.z = 0;
@@ -464,7 +1306,7 @@
                 var cls;
                 if (c.mode === 'happy')
                     cls = 'hp';
-                else if (c.mode === 'shoot')
+                else if (c.mode === 'shoot' || c.mode === 'defshoot' || (c.mode === 'defend' && c.z > 0))
                     cls = 'jp';
                 else if (c.mode === 'rest')
                     cls = 'lf';
@@ -487,12 +1329,22 @@
             players.forEach(function(c) {
                 c.x = Math.max(2, Math.min(W - CW - 2, c.x));
                 c.el.style.transform = 'translate(' + c.x + 'px,' + (base - CH - c.z) + 'px)'
-            })
+            });
+            if (gameMode === 'midfield' && passReady && lastKicker && B.z < 52) {
+                for (var i = 0; i < players.length; i++) {
+                    var p = players[i];
+                    if (p !== lastKicker && Math.abs((p.x + CW / 2) - B.x) < 42) {
+                        bumpPass();
+                        lastKicker = p;
+                        passReady = false;
+                        break
+                    }
+                }
+            }
         }
         var words = ['GOOOL!', 'VISCA!', 'FORÇA!']
           , ccols = ['var(--blue)', 'var(--garnet)', 'var(--ok)']
-          , wi = 0
-          , stt;
+          , wi = 0;
         function celebrate(c) {
             c.mode = 'happy';
             c.t = 2600;
@@ -538,7 +1390,7 @@
             st.textContent = '★ feeling the goal';
             clearTimeout(stt);
             stt = setTimeout(function() {
-                st.textContent = '● 3 players on pitch'
+                st.textContent = modeStatus[gameMode] || '● 3 players on pitch'
             }, 2600)
         }
         var vis = false
